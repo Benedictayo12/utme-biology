@@ -240,7 +240,6 @@ def extract_page_diagram_fast(local_pdf_path: str, pdf_page: int, question_text:
         if pdf_page > len(doc):
             return ""
         page = doc[pdf_page - 1]
-        # 1. Try extracting actual embedded diagram images on that page
         candidates = []
         for img_info in page.get_images(full=True):
             xref = img_info[0]
@@ -249,7 +248,6 @@ def extract_page_diagram_fast(local_pdf_path: str, pdf_page: int, question_text:
                 if r.width >= 60 and r.height >= 60:
                     candidates.append((r.y0, r))
         if candidates:
-            # Pick the image closest to where the question text sits on the page
             q_snippet = question_text[:35].strip()
             text_hits = page.search_for(q_snippet) if q_snippet else []
             if text_hits:
@@ -267,7 +265,6 @@ def extract_page_diagram_fast(local_pdf_path: str, pdf_page: int, question_text:
             pix = page.get_pixmap(clip=clip, dpi=150)
             return base64.b64encode(pix.tobytes("png")).decode("utf-8")
 
-        # 2. Fallback: if diagram is vector-drawn, crop near the question text
         q_snippet = question_text[:35].strip()
         text_hits = page.search_for(q_snippet) if q_snippet else []
         if text_hits:
@@ -283,7 +280,6 @@ def extract_page_diagram_fast(local_pdf_path: str, pdf_page: int, question_text:
         return ""
     except Exception:
         return ""
-
 def _clean_text_key(text: str) -> str:
     return re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
 
@@ -329,12 +325,13 @@ def _call_gemini_safe(contents, models_to_try):
 def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
     relevant_text = _select_relevant_pages(_pages_text, selected_str)
+    request_count = min(num_q + 6, 106)
 
     prompt = (
         f"You are given extracted pages from a {total_pages}-page past UTME Biology PDF. "
-        f"Extract {num_q} distinct past questions on: {selected_str}. "
+        f"Extract {request_count} distinct past questions on: {selected_str}. "
         "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1985. "
-        f"If fewer than {num_q} authentic past questions exist in the provided text on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions to reach {num_q} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''). "
+        f"If fewer than {request_count} authentic past questions exist in the provided text on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions to reach {request_count} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''). "
         "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
         "DIAGRAM RULE: ONLY if the question text explicitly refers to a visual diagram, specimen, food web, chart, or labeled drawing (e.g., 'Use the diagram...', 'Study the specimen...'), set 'pdf_page' to the [PDF PAGE X] integer and 'page_reference' to 'Page X'. For ALL normal text-only questions, you MUST set pdf_page=0 and page_reference=''. Always set diagram_box=[]. "
         "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
@@ -361,6 +358,25 @@ def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_s
                 q.pdf_page = 0
                 q.page_reference = ""
             all_questions.append(q)
+
+    shortfall = num_q - len(all_questions)
+    if shortfall > 0:
+        snippets = " | ".join([q.question_text[:45] for q in all_questions[-35:]])
+        fill_prompt = (
+            f"Create {shortfall + 2} original, self-contained JAMB UTME 2027 syllabus Biology MCQs on: {selected_str}. "
+            f"Do NOT repeat: {snippets}. Set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''. "
+            "No prefix letters on options. Set correct_letter to 'A', 'B', 'C', or 'D' and give a 1-sentence explanation."
+        )
+        fill_resp = _call_gemini_safe([fill_prompt], models_to_try)
+        fill_quiz = Quiz.model_validate_json(fill_resp.text)
+        for q in fill_quiz.questions:
+            q.correct_letter = q.correct_letter.strip().upper()[:1]
+            q.source_type = "UTME-Style Practice"
+            q.year = 2027
+            q.pdf_page = 0
+            q.page_reference = ""
+            if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
+                all_questions.append(q)
 
     past_qs = sorted([q for q in all_questions if q.source_type == "Past UTME"], key=lambda x: x.year, reverse=True)
     style_qs = [q for q in all_questions if q.source_type != "Past UTME"]

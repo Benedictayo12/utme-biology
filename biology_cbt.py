@@ -1,6 +1,7 @@
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
+from google.genai import types
 from google.genai.errors import APIError
 from pydantic import BaseModel
 from pypdf import PdfReader
@@ -146,7 +147,6 @@ client = genai.Client(api_key=api_key)
 
 HISTORY_FILE = "biology_exam_history.json"
 RECOVERY_FILE = "biology_active_sessions.json"
-
 def load_json_file(path, default_val):
     if os.path.exists(path):
         try:
@@ -190,20 +190,13 @@ def clear_active_progress(student_name):
         del sessions[key]
         save_json_file(RECOVERY_FILE, sessions)
 
+@st.cache_resource(ttl=86400, show_spinner=False)
 def get_full_biology_pdf():
     pdf_files = glob.glob("*.pdf")
     if not pdf_files:
         st.error("No PDF file found in the GitHub repository!")
         st.stop()
     local_path = pdf_files[0]
-
-    if "uploaded_pdf_name" in st.session_state:
-        try:
-            existing = client.files.get(name=st.session_state.uploaded_pdf_name)
-            if existing.state.name == "ACTIVE":
-                return existing, st.session_state.get("uploaded_pdf_pages", 300), local_path
-        except Exception:
-            pass
 
     reader = PdfReader(local_path)
     total_pages = len(reader.pages)
@@ -213,8 +206,6 @@ def get_full_biology_pdf():
         time.sleep(1)
         uploaded = client.files.get(name=uploaded.name)
 
-    st.session_state.uploaded_pdf_name = uploaded.name
-    st.session_state.uploaded_pdf_pages = total_pages
     return uploaded, total_pages, local_path
 
 def crop_pdf_diagram(local_pdf_path: str, pdf_page: int, box: list[int]) -> str:
@@ -265,10 +256,11 @@ def _call_gemini_safe(contents, models_to_try):
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": Quiz,
-                },
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=Quiz,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
             )
         except APIError as e:
             last_error = e
@@ -282,91 +274,49 @@ def _call_gemini_safe(contents, models_to_try):
             continue
     raise RuntimeError(f"AI models temporarily busy ({last_error}). Please try again.")
 
-def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, total_pages):
-    models_to_try = [
-        "gemini-3.5-flash-lite",
-        "gemini-2.5-flash",
-    ]
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fetch_cached_biology_questions(_pdf_doc, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3-flash-preview"]
+    request_count = min(num_q + 5, 105)
+
+    prompt = (
+        f"Scan the {total_pages}-page past UTME Biology PDF and extract {request_count} distinct past questions on: {selected_str}. "
+        "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1985. "
+        f"If fewer than {request_count} authentic past questions exist in the PDF on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions (no external drawings needed) to reach {request_count} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[]). "
+        "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Biology syllabus objectives. "
+        "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
+        "BIOLOGY DIAGRAMS & DRAWINGS: If a PDF question refers to a labeled drawing, specimen, food web, cell, organ, or graph on that PDF page, record the 1-based PDF page number in 'pdf_page' and its tight bounding box [ymin, xmin, ymax, xmax] (0-1000 scale) in 'diagram_box'; otherwise set pdf_page=0 and diagram_box=[]. "
+        "Clean up all biological/scientific names and formatting. "
+        "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
+        "Verify the PDF answer key carefully and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
+        "Give a crisp, accurate 1-sentence explanation of why the correct option is right. "
+        "Note original textbook page in page_reference."
+    )
+
+    response = _call_gemini_safe([_pdf_doc, prompt], models_to_try)
+    batch_quiz = Quiz.model_validate_json(response.text)
+
     all_questions = []
-    batch_size = 40
-    status_box = st.empty()
-
-    for round_idx in range(4):
-        if len(all_questions) >= num_q:
-            break
-        needed = min(batch_size, (num_q - len(all_questions)) + 6)
-        status_box.info(f"Scanning Biology PDF (Batch {round_idx + 1})... ({len(all_questions)} / {num_q} ready)")
-
-        already_extracted = ""
-        if all_questions:
-            snippets = [q.question_text[:50] for q in all_questions[-55:]]
-            already_extracted = "Do NOT repeat any of these questions: " + " | ".join(snippets) + ". "
-
-        year_focus = (
-            "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1995. "
-            if round_idx == 0
-            else "Search all remaining pages and older years (2014 down to 1985) for any missed questions on this topic. "
-        )
-
-        prompt = (
-            f"Scan the entire {total_pages}-page past UTME Biology PDF and extract up to {needed} distinct past questions on: {selected_str}. "
-            f"{year_focus}"
-            f"{already_extracted}"
-            "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Biology syllabus objectives. "
-            "Record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
-            "BIOLOGY DIAGRAMS & DRAWINGS: If a question refers to a labeled drawing, specimen, food web, cell, organ, or graph on that PDF page, record the 1-based PDF page number in 'pdf_page' and its tight bounding box [ymin, xmin, ymax, xmax] (0-1000 scale) in 'diagram_box'; otherwise set pdf_page=0 and diagram_box=[]. "
-            "Clean up all biological/scientific names and formatting. "
-            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
-            "Verify the PDF answer key carefully and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
-            "Give a crisp, accurate 2-sentence explanation of why the correct option is right (and identify any labeled parts if applicable). "
-            "Note original textbook page in page_reference."
-        )
-
-        response = _call_gemini_safe([pdf_doc, prompt], models_to_try)
-        batch_quiz = Quiz.model_validate_json(response.text)
-        added_this_round = 0
-        for q in batch_quiz.questions:
-            q.correct_letter = q.correct_letter.strip().upper()[:1]
+    for q in batch_quiz.questions:
+        q.correct_letter = q.correct_letter.strip().upper()[:1]
+        if q.source_type != "UTME-Style Practice":
             q.source_type = "Past UTME"
-            if q.correct_letter not in ("A", "B", "C", "D"):
-                continue
-            if not _is_duplicate(q, all_questions):
-                if q.pdf_page > 0 and len(q.diagram_box) == 4:
-                    q.diagram_b64 = crop_pdf_diagram(local_pdf_path, q.pdf_page, q.diagram_box)
-                all_questions.append(q)
-                added_this_round += 1
-
-        if added_this_round == 0:
-            break
-
-    shortfall = num_q - len(all_questions)
-    if shortfall > 0:
-        status_box.info(
-            f"Found {len(all_questions)} past UTME questions in PDF. Generating {shortfall} UTME-style practice question(s) to complete {num_q}..."
-        )
-        existing_snippets = " | ".join([q.question_text[:50] for q in all_questions[-40:]])
-        fill_prompt = (
-            f"Create {shortfall} original, self-contained JAMB UTME Biology multiple-choice questions strictly aligned with the 2027 JAMB syllabus on: {selected_str}. "
-            f"Do NOT duplicate any of these existing questions: {existing_snippets}. "
-            "Do not depend on external drawings. Match authentic JAMB UTME difficulty and four-option structure. "
-            "Set year to 2027, source_type to 'UTME-Style Practice', pdf_page to 0, diagram_box to [], and page_reference to ''. "
-            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters. "
-            "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and provide a crisp 2-sentence explanation."
-        )
-        fill_resp = _call_gemini_safe([fill_prompt], models_to_try)
-        fill_quiz = Quiz.model_validate_json(fill_resp.text)
-        for q in fill_quiz.questions:
-            q.correct_letter = q.correct_letter.strip().upper()[:1]
-            q.source_type = "UTME-Style Practice"
+        else:
             q.year = 2027
-            if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
-                all_questions.append(q)
+        if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
+            if q.source_type == "Past UTME" and q.pdf_page > 0 and len(q.diagram_box) == 4:
+                q.diagram_b64 = crop_pdf_diagram(local_pdf_path, q.pdf_page, q.diagram_box)
+            all_questions.append(q)
 
-    status_box.empty()
     past_qs = sorted([q for q in all_questions if q.source_type == "Past UTME"], key=lambda x: x.year, reverse=True)
     style_qs = [q for q in all_questions if q.source_type != "Past UTME"]
     final_qs = (past_qs + style_qs)[:num_q]
-    return Quiz(questions=final_qs)
+    return [q.model_dump() for q in final_qs]
+
+def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, total_pages):
+    raw_list = _fetch_cached_biology_questions(pdf_doc, local_pdf_path, selected_str, num_q, total_pages)
+    qs = [Question.model_validate(item) for item in raw_list]
+    return Quiz(questions=qs)
 def render_calculator():
     calc_html = """
     <div style="background:#ffffff; border:1px solid #cbd5e1; border-radius:8px; padding:10px; font-family:sans-serif;">
@@ -585,7 +535,7 @@ if "quiz" not in st.session_state:
                 st.warning("Please enter your name and select at least one topic.")
             else:
                 selected_str = ", ".join(topics)
-                with st.spinner("Scanning Biology PDF and cropping diagrams..."):
+                with st.spinner(f"Preparing {num_q} Biology questions..."):
                     try:
                         pdf_doc, total_pages, local_path = get_full_biology_pdf()
                         quiz_obj = generate_quiz_with_fallback(
@@ -850,6 +800,7 @@ elif not st.session_state.submitted:
                     st.session_state.current_q = q_num
                     save_active_progress()
                     st.rerun()
+
 else:
     questions = st.session_state.quiz.questions
     total_q = len(questions)

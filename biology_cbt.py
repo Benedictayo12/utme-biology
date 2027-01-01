@@ -198,15 +198,40 @@ def get_full_biology_pdf():
         st.stop()
     local_path = pdf_files[0]
 
-    reader = PdfReader(local_path)
-    total_pages = len(reader.pages)
+    doc = fitz.open(local_path)
+    total_pages = len(doc)
+    pages_text = []
+    for i, page in enumerate(doc):
+        txt = page.get_text("text").strip()
+        if txt:
+            pages_text.append((i + 1, txt))
 
-    uploaded = client.files.upload(file=local_path, config={"mime_type": "application/pdf"})
-    while uploaded.state.name == "PROCESSING":
-        time.sleep(1)
-        uploaded = client.files.get(name=uploaded.name)
+    return pages_text, total_pages, local_path
 
-    return uploaded, total_pages, local_path
+def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str, max_chars: int = 95000) -> str:
+    stop_words = {"and", "the", "of", "in", "for", "with", "on", "to", "a", "an", "types", "meaning", "need"}
+    keywords = [
+        w for w in re.findall(r"[a-z]{3,}", selected_str.lower())
+        if w not in stop_words
+    ]
+    scored = []
+    for page_num, txt in pages_text:
+        low = txt.lower()
+        score = sum(low.count(kw) for kw in keywords)
+        scored.append((score, page_num, txt))
+
+    # Prioritize highest keyword-matching pages, then spread across years
+    scored.sort(key=lambda x: (x[0] > 0, x[0]), reverse=True)
+
+    chunks = []
+    total_len = 0
+    for score, page_num, txt in scored:
+        block = f"\n--- [PDF PAGE {page_num}] ---\n{txt}"
+        if total_len + len(block) > max_chars:
+            break
+        chunks.append(block)
+        total_len += len(block)
+    return "".join(chunks)
 
 def crop_pdf_diagram(local_pdf_path: str, pdf_page: int, box: list[int]) -> str:
     if not local_pdf_path or pdf_page < 1 or not box or len(box) != 4:
@@ -227,7 +252,7 @@ def crop_pdf_diagram(local_pdf_path: str, pdf_page: int, box: list[int]) -> str:
             min(rect.width, (xmax / 1000.0) * rect.width + pad),
             min(rect.height, (ymax / 1000.0) * rect.height + pad),
         )
-        pix = page.get_pixmap(clip=clip, dpi=160)
+        pix = page.get_pixmap(clip=clip, dpi=150)
         return base64.b64encode(pix.tobytes("png")).decode("utf-8")
     except Exception:
         return ""
@@ -274,25 +299,22 @@ def _call_gemini_safe(contents, models_to_try):
     raise RuntimeError(f"AI models temporarily busy ({last_error}). Please try again.")
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _fetch_cached_biology_questions(_pdf_doc, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
+def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
-    request_count = min(num_q + 5, 105)
+    relevant_text = _select_relevant_pages(_pages_text, selected_str)
 
     prompt = (
-        f"Scan the {total_pages}-page past UTME Biology PDF and extract {request_count} distinct past questions on: {selected_str}. "
+        f"You are given extracted pages from a {total_pages}-page past UTME Biology PDF. "
+        f"Extract {num_q} distinct past questions on: {selected_str}. "
         "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1985. "
-        f"If fewer than {request_count} authentic past questions exist in the PDF on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions (no external drawings needed) to reach {request_count} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[]). "
-        "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Biology syllabus objectives. "
-        "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
-        "BIOLOGY DIAGRAMS & DRAWINGS: If a PDF question refers to a labeled drawing, specimen, food web, cell, organ, or graph on that PDF page, record the 1-based PDF page number in 'pdf_page' and its tight bounding box [ymin, xmin, ymax, xmax] (0-1000 scale) in 'diagram_box'; otherwise set pdf_page=0 and diagram_box=[]. "
-        "Clean up all biological/scientific names and formatting. "
+        f"If fewer than {num_q} authentic past questions exist in the provided text on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions to reach {num_q} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[]). "
+        "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated), set source_type to 'Past UTME', and record the [PDF PAGE X] number in 'pdf_page'. Set diagram_box=[] and page_reference='' unless a diagram is explicitly needed. "
         "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
-        "Verify the PDF answer key carefully and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
-        "Give a crisp, accurate 1-sentence explanation of why the correct option is right. "
-        "Note original textbook page in page_reference."
+        "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and give a crisp 1-sentence explanation.\n\n"
+        f"PDF CONTENT:\n{relevant_text}"
     )
 
-    response = _call_gemini_safe([_pdf_doc, prompt], models_to_try)
+    response = _call_gemini_safe([prompt], models_to_try)
     batch_quiz = Quiz.model_validate_json(response.text)
 
     all_questions = []
@@ -312,8 +334,8 @@ def _fetch_cached_biology_questions(_pdf_doc, local_pdf_path: str, selected_str:
     final_qs = (past_qs + style_qs)[:num_q]
     return [q.model_dump() for q in final_qs]
 
-def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, total_pages):
-    raw_list = _fetch_cached_biology_questions(pdf_doc, local_pdf_path, selected_str, num_q, total_pages)
+def generate_quiz_with_fallback(pages_text, local_pdf_path, selected_str, num_q, total_pages):
+    raw_list = _fetch_cached_biology_questions(pages_text, local_pdf_path, selected_str, num_q, total_pages)
     qs = [Question.model_validate(item) for item in raw_list]
     return Quiz(questions=qs)
 

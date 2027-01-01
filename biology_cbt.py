@@ -220,7 +220,6 @@ def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str,
         score = sum(low.count(kw) for kw in keywords)
         scored.append((score, page_num, txt))
 
-    # Prioritize highest keyword-matching pages, then spread across years
     scored.sort(key=lambda x: (x[0] > 0, x[0]), reverse=True)
 
     chunks = []
@@ -233,27 +232,55 @@ def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str,
         total_len += len(block)
     return "".join(chunks)
 
-def crop_pdf_diagram(local_pdf_path: str, pdf_page: int, box: list[int]) -> str:
-    if not local_pdf_path or pdf_page < 1 or not box or len(box) != 4:
+def extract_page_diagram_fast(local_pdf_path: str, pdf_page: int, question_text: str) -> str:
+    if not local_pdf_path or pdf_page < 1:
         return ""
     try:
         doc = fitz.open(local_pdf_path)
         if pdf_page > len(doc):
             return ""
         page = doc[pdf_page - 1]
-        rect = page.rect
-        ymin, xmin, ymax, xmax = [max(0, min(1000, int(v))) for v in box]
-        if ymax <= ymin or xmax <= xmin:
-            return ""
-        pad = 8
-        clip = fitz.Rect(
-            max(0, (xmin / 1000.0) * rect.width - pad),
-            max(0, (ymin / 1000.0) * rect.height - pad),
-            min(rect.width, (xmax / 1000.0) * rect.width + pad),
-            min(rect.height, (ymax / 1000.0) * rect.height + pad),
-        )
-        pix = page.get_pixmap(clip=clip, dpi=150)
-        return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+        # 1. Try extracting actual embedded diagram images on that page
+        candidates = []
+        for img_info in page.get_images(full=True):
+            xref = img_info[0]
+            rects = page.get_image_rects(xref)
+            for r in rects:
+                if r.width >= 60 and r.height >= 60:
+                    candidates.append((r.y0, r))
+        if candidates:
+            # Pick the image closest to where the question text sits on the page
+            q_snippet = question_text[:35].strip()
+            text_hits = page.search_for(q_snippet) if q_snippet else []
+            if text_hits:
+                q_y = text_hits[0].y0
+                best_rect = min(candidates, key=lambda item: abs(item[0] - q_y))[1]
+            else:
+                best_rect = candidates[0][1]
+            pad = 8
+            clip = fitz.Rect(
+                max(0, best_rect.x0 - pad),
+                max(0, best_rect.y0 - pad),
+                min(page.rect.width, best_rect.x1 + pad),
+                min(page.rect.height, best_rect.y1 + pad),
+            )
+            pix = page.get_pixmap(clip=clip, dpi=150)
+            return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+
+        # 2. Fallback: if diagram is vector-drawn, crop near the question text
+        q_snippet = question_text[:35].strip()
+        text_hits = page.search_for(q_snippet) if q_snippet else []
+        if text_hits:
+            hit = text_hits[0]
+            clip = fitz.Rect(
+                0,
+                max(0, hit.y0 - 160),
+                page.rect.width,
+                min(page.rect.height, hit.y1 + 60),
+            )
+            pix = page.get_pixmap(clip=clip, dpi=140)
+            return base64.b64encode(pix.tobytes("png")).decode("utf-8")
+        return ""
     except Exception:
         return ""
 
@@ -307,8 +334,9 @@ def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_s
         f"You are given extracted pages from a {total_pages}-page past UTME Biology PDF. "
         f"Extract {num_q} distinct past questions on: {selected_str}. "
         "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1985. "
-        f"If fewer than {num_q} authentic past questions exist in the provided text on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions to reach {num_q} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[]). "
-        "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated), set source_type to 'Past UTME', and record the [PDF PAGE X] number in 'pdf_page'. Set diagram_box=[] and page_reference='' unless a diagram is explicitly needed. "
+        f"If fewer than {num_q} authentic past questions exist in the provided text on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions to reach {num_q} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''). "
+        "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
+        "DIAGRAM RULE: ONLY if the question text explicitly refers to a visual diagram, specimen, food web, chart, or labeled drawing (e.g., 'Use the diagram...', 'Study the specimen...'), set 'pdf_page' to the [PDF PAGE X] integer and 'page_reference' to 'Page X'. For ALL normal text-only questions, you MUST set pdf_page=0 and page_reference=''. Always set diagram_box=[]. "
         "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
         "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and give a crisp 1-sentence explanation.\n\n"
         f"PDF CONTENT:\n{relevant_text}"
@@ -318,6 +346,7 @@ def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_s
     batch_quiz = Quiz.model_validate_json(response.text)
 
     all_questions = []
+    diagram_triggers = ("diagram", "figure", "specimen", "chart", "graph", "labeled", "labelled", "illustration", "above", "below")
     for q in batch_quiz.questions:
         q.correct_letter = q.correct_letter.strip().upper()[:1]
         if q.source_type != "UTME-Style Practice":
@@ -325,8 +354,12 @@ def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_s
         else:
             q.year = 2027
         if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
-            if q.source_type == "Past UTME" and q.pdf_page > 0 and len(q.diagram_box) == 4:
-                q.diagram_b64 = crop_pdf_diagram(local_pdf_path, q.pdf_page, q.diagram_box)
+            needs_visual = any(w in q.question_text.lower() for w in diagram_triggers)
+            if q.source_type == "Past UTME" and q.pdf_page > 0 and needs_visual:
+                q.diagram_b64 = extract_page_diagram_fast(local_pdf_path, q.pdf_page, q.question_text)
+            else:
+                q.pdf_page = 0
+                q.page_reference = ""
             all_questions.append(q)
 
     past_qs = sorted([q for q in all_questions if q.source_type == "Past UTME"], key=lambda x: x.year, reverse=True)

@@ -659,7 +659,7 @@ if "quiz" not in st.session_state:
             except Exception as e:
                 st.error(f"Invalid exam file: {e}")
 
-    with tab_history:
+       with tab_history:
         history_records = load_json_file(HISTORY_FILE, [])
         if not history_records:
             st.info("No completed exams recorded yet. Finished exams appear here automatically.")
@@ -728,11 +728,11 @@ if "quiz" not in st.session_state:
                             data=pack_str,
                             file_name=f"UTME_Biology_{rec.get('student', 'Exam')}_{idx_rev + 1}.json",
                             mime="application/json",
-                            key=f"dl_hist_{orig_index}",
+                            key=f"dl_hist_{idx_rev}",
                             use_container_width=True,
                         )
                 with hc2:
-                    if has_qs and st.button("Retake Now", key=f"retake_hist_{orig_index}", use_container_width=True):
+                    if has_qs and st.button("Retake Now", key=f"retake_hist_{idx_rev}", use_container_width=True):
                         if not student_name.strip():
                             st.warning("Enter your Candidate Name above first.")
                         else:
@@ -748,7 +748,7 @@ if "quiz" not in st.session_state:
                             st.rerun()
                 if hc3 is not None:
                     with hc3:
-                        if st.button("Delete", key=f"del_hist_{orig_index}", use_container_width=True):
+                        if st.button("Delete", key=f"del_hist_{idx_rev}", use_container_width=True):
                             history_records.pop(orig_index)
                             save_json_file(HISTORY_FILE, history_records)
                             st.rerun()

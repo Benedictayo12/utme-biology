@@ -259,7 +259,6 @@ def _call_gemini_safe(contents, models_to_try):
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=Quiz,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
                 ),
             )
         except APIError as e:
@@ -276,7 +275,7 @@ def _call_gemini_safe(contents, models_to_try):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_cached_biology_questions(_pdf_doc, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-3-flash-preview"]
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
     request_count = min(num_q + 5, 105)
 
     prompt = (
@@ -317,6 +316,7 @@ def generate_quiz_with_fallback(pdf_doc, local_pdf_path, selected_str, num_q, to
     raw_list = _fetch_cached_biology_questions(pdf_doc, local_pdf_path, selected_str, num_q, total_pages)
     qs = [Question.model_validate(item) for item in raw_list]
     return Quiz(questions=qs)
+
 def render_calculator():
     calc_html = """
     <div style="background:#ffffff; border:1px solid #cbd5e1; border-radius:8px; padding:10px; font-family:sans-serif;">

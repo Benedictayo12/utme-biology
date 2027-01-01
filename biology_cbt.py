@@ -659,7 +659,7 @@ if "quiz" not in st.session_state:
             except Exception as e:
                 st.error(f"Invalid exam file: {e}")
 
-       with tab_history:
+    with tab_history:
         history_records = load_json_file(HISTORY_FILE, [])
         if not history_records:
             st.info("No completed exams recorded yet. Finished exams appear here automatically.")

@@ -8,6 +8,7 @@ from pypdf import PdfReader
 import fitz  # PyMuPDF for auto-cropping Biology diagrams
 import time, glob, json, random, os, re, base64
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 
 class Question(BaseModel):
     year: int = 0
@@ -147,6 +148,33 @@ client = genai.Client(api_key=api_key)
 
 HISTORY_FILE = "biology_exam_history.json"
 RECOVERY_FILE = "biology_active_sessions.json"
+BIO_SUBKEYWORDS = {
+    "living": ["cell", "organelle", "mitochondria", "ribosome", "nucleus", "osmosis", "diffusion", "plasmolysis", "turgidity", "prokaryote", "eukaryote"],
+    "evolution": ["monera", "protista", "fungi", "plantae", "animalia", "amoeba", "paramecium", "euglena", "spirogyra", "bryophyte", "pteridophyte", "arthropod", "vertebrate"],
+    "adaptations": ["camouflage", "counter-shading", "xerophyte", "hydrophyte", "mesophyte", "hibernation", "aestivation", "mimicry", "behavioural"],
+    "internal": ["xylem", "phloem", "cambium", "epidermis", "stomata", "dicot", "monocot", "heart", "kidney", "nephron", "liver", "intestine"],
+    "nutrition": ["photosynthesis", "chlorophyll", "enzyme", "amylase", "pepsin", "trypsin", "lipase", "benedict", "biuret", "millon", "fehling", "vitamin", "holozoic"],
+    "transport": ["transpiration", "translocation", "haemoglobin", "erythrocyte", "leucocyte", "platelet", "artery", "vein", "capillary", "lymph", "systole"],
+    "respiration": ["glycolysis", "krebs", "aerobic", "anaerobic", "fermentation", "alveoli", "gill", "spiracle", "trachea", "atp"],
+    "excretion": ["nephron", "glomerulus", "bowman", "urea", "uric acid", "nephridium", "malpighian", "flame cell", "lenticel"],
+    "support": ["skeleton", "vertebra", "joint", "synovial", "ligament", "tendon", "tropism", "phototropism", "geotropism", "nastic", "auxin"],
+    "reproduction": ["pollination", "fertilization", "placenta", "ovary", "testis", "meiosis", "mitosis", "vegetative", "gamete", "menstrual"],
+    "growth": ["germination", "epigeal", "hypogeal", "meristem", "auxin", "gibberellin", "cytokinin", "auxanometer"],
+    "co-ordination": ["neuron", "synapse", "reflex", "brain", "cerebrum", "cerebellum", "medulla", "hormone", "insulin", "adrenaline", "thyroxine", "homeostasis", "retina", "cochlea"],
+    "distribution": ["abiotic", "biotic", "edaphic", "temperature", "rainfall", "salinity", "ph", "turbidity"],
+    "symbiotic": ["mutualism", "commensalism", "parasitism", "saprophytism", "predation", "food chain", "food web", "trophic"],
+    "habitats": ["estuarine", "marine", "freshwater", "marsh", "mangrove", "arboreal"],
+    "biomes": ["savanna", "rainforest", "sahel", "guinea", "sudan", "montane"],
+    "ecology": ["succession", "population", "quadrat", "transect", "overcrowding", "carrying capacity", "density"],
+    "soil": ["humus", "loam", "clay", "sand", "erosion", "leaching", "nitrogen cycle", "rhizobium", "nitrifying"],
+    "humans": ["malaria", "cholera", "typhoid", "vector", "pollution", "conservation", "sanitation", "immunization"],
+    "variation": ["continuous", "discontinuous", "fingerprint", "morphological", "physiological"],
+    "heredity": ["mendel", "dominant", "recessive", "genotype", "phenotype", "allele", "homozygous", "heterozygous", "chromosome", "dna", "rna", "sex-linked"],
+    "genetics": ["blood group", "abo", "rhesus", "sickle cell", "haemophilia", "colour blindness", "hybrid", "inbreeding"],
+    "theories": ["lamarck", "darwin", "natural selection", "mutation", "use and disuse"],
+    "evidence": ["fossil", "homologous", "analogous", "vestigial", "embryology"]
+}
+
 def load_json_file(path, default_val):
     if os.path.exists(path):
         try:
@@ -208,19 +236,37 @@ def get_full_biology_pdf():
 
     return pages_text, total_pages, local_path
 
-def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str, max_chars: int = 95000) -> str:
+def _select_relevant_pages(pages_text: list[tuple[int, str]], selected_str: str, max_chars: int = 125000, prefer_older: bool = False) -> str:
     stop_words = {"and", "the", "of", "in", "for", "with", "on", "to", "a", "an", "types", "meaning", "need"}
-    keywords = [
+    base_words = [
         w for w in re.findall(r"[a-z]{3,}", selected_str.lower())
         if w not in stop_words
     ]
+    keywords = set(base_words)
+    for bw in base_words:
+        if bw in BIO_SUBKEYWORDS:
+            keywords.update(BIO_SUBKEYWORDS[bw])
+
+    recent_years = tuple(str(y) for y in range(2026, 2014, -1))
+    mid_years = tuple(str(y) for y in range(2014, 2004, -1))
+
     scored = []
     for page_num, txt in pages_text:
         low = txt.lower()
-        score = sum(low.count(kw) for kw in keywords)
-        scored.append((score, page_num, txt))
+        kw_score = sum(low.count(kw) for kw in keywords)
+        has_recent = any(y in txt for y in recent_years)
+        has_mid = any(y in txt for y in mid_years)
 
-    scored.sort(key=lambda x: (x[0] > 0, x[0]), reverse=True)
+        if prefer_older:
+            year_boost = 600 if (has_mid and not has_recent) else (150 if has_recent else 0)
+        else:
+            year_boost = 600 if has_recent else (150 if has_mid else 0)
+
+        recency_order = page_num * 0.2 if not prefer_older else (len(pages_text) - page_num) * 0.2
+        total_score = (kw_score * 8) + year_boost + recency_order
+        scored.append((total_score, page_num, txt))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
 
     chunks = []
     total_len = 0
@@ -263,19 +309,6 @@ def extract_page_diagram_fast(local_pdf_path: str, pdf_page: int, question_text:
                 min(page.rect.height, best_rect.y1 + pad),
             )
             pix = page.get_pixmap(clip=clip, dpi=150)
-            return base64.b64encode(pix.tobytes("png")).decode("utf-8")
-
-        q_snippet = question_text[:35].strip()
-        text_hits = page.search_for(q_snippet) if q_snippet else []
-        if text_hits:
-            hit = text_hits[0]
-            clip = fitz.Rect(
-                0,
-                max(0, hit.y0 - 160),
-                page.rect.width,
-                min(page.rect.height, hit.y1 + 60),
-            )
-            pix = page.get_pixmap(clip=clip, dpi=140)
             return base64.b64encode(pix.tobytes("png")).decode("utf-8")
         return ""
     except Exception:
@@ -324,35 +357,46 @@ def _call_gemini_safe(contents, models_to_try):
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_str: str, num_q: int, total_pages: int) -> list[dict]:
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
-    relevant_text = _select_relevant_pages(_pages_text, selected_str)
-    request_count = min(num_q + 6, 106)
 
-    prompt = (
-        f"You are given extracted pages from a {total_pages}-page past UTME Biology PDF. "
-        f"Extract {request_count} distinct past questions on: {selected_str}. "
-        "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1985. "
-        f"If fewer than {request_count} authentic past questions exist in the provided text on this topic, generate original self-contained JAMB 2027 syllabus-aligned UTME-style questions to reach {request_count} total questions (set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''). "
-        "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
-        "DIAGRAM RULE: ONLY if the question text explicitly refers to a visual diagram, specimen, food web, chart, or labeled drawing (e.g., 'Use the diagram...', 'Study the specimen...'), set 'pdf_page' to the [PDF PAGE X] integer and 'page_reference' to 'Page X'. For ALL normal text-only questions, you MUST set pdf_page=0 and page_reference=''. Always set diagram_box=[]. "
-        "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
-        "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and give a crisp 1-sentence explanation.\n\n"
-        f"PDF CONTENT:\n{relevant_text}"
-    )
+    def _run_batch(batch_target: int, prefer_older: bool) -> list[Question]:
+        relevant_text = _select_relevant_pages(_pages_text, selected_str, max_chars=125000, prefer_older=prefer_older)
+        era_instruction = (
+            "Extract past UTME questions from years 2014 down to 2000 first, then any other available years in the text. "
+            if prefer_older
+            else "Extract past UTME questions strictly prioritizing newest years first (2026 down to 2015), then 2014 down to 2005. "
+        )
+        prompt = (
+            f"You are given extracted pages from a {total_pages}-page past UTME Biology PDF. "
+            f"Extract {batch_target} distinct authentic past UTME questions on: {selected_str}. "
+            f"{era_instruction}"
+            "Do NOT invent AI practice questions if authentic past questions exist in the PDF text below. "
+            "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching current JAMB UTME Biology syllabus objectives. "
+            "For PDF questions, record the 4-digit exam year in 'year' (0 if unstated) and set source_type to 'Past UTME'. "
+            "DIAGRAM RULE: ONLY if the question text explicitly refers to a visual diagram, specimen, food web, chart, or labeled drawing (e.g., 'Use the diagram...', 'Study the specimen...'), set 'pdf_page' to the [PDF PAGE X] integer and 'page_reference' to 'Page X'. For ALL normal text-only questions, you MUST set pdf_page=0 and page_reference=''. Always set diagram_box=[]. "
+            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
+            "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and give a crisp 1-sentence explanation.\n\n"
+            f"PDF CONTENT:\n{relevant_text}"
+        )
+        resp = _call_gemini_safe([prompt], models_to_try)
+        return Quiz.model_validate_json(resp.text).questions
 
-    response = _call_gemini_safe([prompt], models_to_try)
-    batch_quiz = Quiz.model_validate_json(response.text)
+    if num_q <= 45:
+        raw_batch = _run_batch(min(num_q + 6, 52), prefer_older=False)
+    else:
+        half_target = (num_q // 2) + 6
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_run_batch, half_target, False)
+            f2 = pool.submit(_run_batch, half_target, True)
+            raw_batch = f1.result() + f2.result()
 
     all_questions = []
     diagram_triggers = ("diagram", "figure", "specimen", "chart", "graph", "labeled", "labelled", "illustration", "above", "below")
-    for q in batch_quiz.questions:
+    for q in raw_batch:
         q.correct_letter = q.correct_letter.strip().upper()[:1]
-        if q.source_type != "UTME-Style Practice":
-            q.source_type = "Past UTME"
-        else:
-            q.year = 2027
+        q.source_type = "Past UTME"
         if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
             needs_visual = any(w in q.question_text.lower() for w in diagram_triggers)
-            if q.source_type == "Past UTME" and q.pdf_page > 0 and needs_visual:
+            if q.pdf_page > 0 and needs_visual:
                 q.diagram_b64 = extract_page_diagram_fast(local_pdf_path, q.pdf_page, q.question_text)
             else:
                 q.pdf_page = 0
@@ -365,11 +409,10 @@ def _fetch_cached_biology_questions(_pages_text, local_pdf_path: str, selected_s
         fill_prompt = (
             f"Create {shortfall + 2} original, self-contained JAMB UTME 2027 syllabus Biology MCQs on: {selected_str}. "
             f"Do NOT repeat: {snippets}. Set year=2027, source_type='UTME-Style Practice', pdf_page=0, diagram_box=[], page_reference=''. "
-            "No prefix letters on options. Set correct_letter to 'A', 'B', 'C', or 'D' and give a 1-sentence explanation."
+            "No prefix letters on options. Set correct_letter to 'A', 'B', 'C', or 'D' and give a crisp 1-sentence explanation."
         )
         fill_resp = _call_gemini_safe([fill_prompt], models_to_try)
-        fill_quiz = Quiz.model_validate_json(fill_resp.text)
-        for q in fill_quiz.questions:
+        for q in Quiz.model_validate_json(fill_resp.text).questions:
             q.correct_letter = q.correct_letter.strip().upper()[:1]
             q.source_type = "UTME-Style Practice"
             q.year = 2027
